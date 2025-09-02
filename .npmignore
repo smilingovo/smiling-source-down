@@ -1,0 +1,16 @@
+# 源代码
+src/
+example/
+
+# 配置文件
+vite.config.js
+.npmignore
+
+# 开发依赖
+node_modules/
+
+# 其他
+*.log
+.DS_Store
+.vscode/
+.idea/
