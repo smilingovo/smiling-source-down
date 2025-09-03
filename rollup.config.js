@@ -8,6 +8,6 @@ module.exports = {
     format: "cjs",
     exports: "auto", // 添加这行
   },
-  external: ["fs-extra", "path", "node-fetch"], // 添加这行
+  external: ["path", "fs", "util", "stream", "https", "http"], // 明确声明所有外部依赖
   plugins: [commonjs(), terser()],
 };

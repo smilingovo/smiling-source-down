@@ -1,4 +1,5 @@
-const { startDownload } = require("./src/core");
+const { download, isNeedDownload } = require("./src/core");
 module.exports = {
-  download: startDownload,
+  download,
+  isNeedDownload,
 };

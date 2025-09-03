@@ -6,6 +6,9 @@ download(url, {
   concurrency: 30,
   retries: 3,
   delayMs: 1000,
+  onStart: (start) => {
+    console.log("start", start);
+  },
   onProgress: (progress) => {
     console.log("progress", progress);
   },

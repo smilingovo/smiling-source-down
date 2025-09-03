@@ -1,6 +1,11 @@
-const fs = require("fs-extra");
+const fs = require("fs");
 const path = require("path");
-const fetch = require("node-fetch");
+const { promisify } = require("util");
+const { pipeline } = require("stream");
+const https = require("https");
+const http = require("http");
+
+const streamPipeline = promisify(pipeline);
 
 // ---------------- 工具函数 ----------------
 
@@ -8,12 +13,100 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/**
- * 扁平化 config，提取所有文件任务
- */
+// 判断路径是否存在
+async function pathExists(p) {
+  try {
+    await fs.promises.access(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// 确保目录存在
+async function ensureDir(dirPath) {
+  await fs.promises.mkdir(dirPath, { recursive: true });
+}
+
+// ---------------- fetch 替代 ----------------
+
+function nodeFetch(url, options = {}, redirectCount = 0) {
+  return new Promise((resolve, reject) => {
+    const client = url.startsWith("https") ? https : http;
+    const req = client.request(
+      url,
+      { method: options.method || "GET", headers: options.headers || {} },
+      (res) => {
+        // 处理重定向 (3xx)
+        if ([301, 302, 303, 307, 308].includes(res.statusCode)) {
+          if (redirectCount >= 5) {
+            reject(new Error("Too many redirects"));
+            return;
+          }
+          const location = res.headers.location;
+          if (!location) {
+            reject(new Error("Redirect status but no Location header"));
+            return;
+          }
+          const newUrl = location.startsWith("http")
+            ? location
+            : new URL(location, url).href;
+          // 递归跟随
+          resolve(nodeFetch(newUrl, options, redirectCount + 1));
+          return;
+        }
+
+        if (res.statusCode >= 400) {
+          reject(new Error(`Request failed. Status code: ${res.statusCode}`));
+          return;
+        }
+
+        // buffer 收集器
+        const collectBuffer = async () => {
+          const chunks = [];
+          for await (const chunk of res) chunks.push(chunk);
+          return Buffer.concat(chunks);
+        };
+
+        resolve({
+          ok: res.statusCode >= 200 && res.statusCode < 300,
+          status: res.statusCode,
+          statusText: res.statusMessage,
+          headers: res.headers,
+          url,
+          body: res,
+          async json() {
+            const buf = await collectBuffer();
+            return JSON.parse(buf.toString("utf8"));
+          },
+          async text() {
+            const buf = await collectBuffer();
+            return buf.toString("utf8");
+          },
+          async buffer() {
+            return await collectBuffer();
+          },
+          async arrayBuffer() {
+            const buf = await collectBuffer();
+            return buf.buffer.slice(
+              buf.byteOffset,
+              buf.byteOffset + buf.byteLength
+            );
+          },
+        });
+      }
+    );
+
+    req.on("error", reject);
+    if (options.body) req.write(options.body);
+    req.end();
+  });
+}
+
+// ---------------- 配置解析 ----------------
+
 function extractTasks(config, baseDir) {
   const tasks = [];
-
   function walk(node, currentDir) {
     if (node.type === "file") {
       tasks.push({
@@ -25,62 +118,47 @@ function extractTasks(config, baseDir) {
       node.children.forEach((child) => walk(child, dir));
     }
   }
-
   config.forEach((root) => walk(root, baseDir));
   return tasks;
 }
 
 // ---------------- 下载核心 ----------------
 
-/**
- * 单文件下载（支持断点续传 & 重试）
- */
 async function downloadFile({
-  url, // 文件url
-  dest, // 文件保存路径
-  retries = 3, // 重试次数
-  delayMs = 1000, // 重试间隔
-  onSuccess = () => {}, // 文件下载成功
-  onError = () => {}, // 文件下载失败
+  url,
+  dest,
+  retries = 3,
+  delayMs = 1000,
+  onSuccess = () => {},
+  onError = () => {},
 } = {}) {
   let lastError;
 
   for (let attempt = 1; attempt <= retries; attempt++) {
     try {
       // 如果文件已经存在，则跳过
-      if (await fs.pathExists(dest)) {
-        // console.log(`🔄 跳过已存在的文件: ${dest}`)
+      if (await pathExists(dest)) {
         onSuccess(dest);
         return;
       }
-      await fs.ensureDir(path.dirname(dest));
+      await ensureDir(path.dirname(dest));
 
       let start = 0;
-      if (await fs.pathExists(dest)) {
-        const stat = await fs.stat(dest);
+      if (await pathExists(dest)) {
+        const stat = await fs.promises.stat(dest);
         start = stat.size;
       }
 
       const headers = start > 0 ? { Range: `bytes=${start}-` } : {};
-      const response = await fetch(url, { headers });
+      const response = await nodeFetch(url, { headers });
 
-      const writer = fs.createWriteStream(dest, {
+      const writeStream = fs.createWriteStream(dest, {
         flags: start > 0 ? "a" : "w",
-      }); // 写入文件,如果文件存在,则追加写入,不存在则创建文件
-
-      response.body.pipe(writer);
-
-      await new Promise((resolve, reject) => {
-        writer.on("finish", () => {
-          onSuccess(dest);
-          resolve();
-        });
-        writer.on("error", (err) => {
-          onError(err);
-          reject(err);
-        });
       });
 
+      await streamPipeline(response.body, writeStream);
+
+      onSuccess(dest);
       return;
     } catch (err) {
       lastError = err;
@@ -93,51 +171,47 @@ async function downloadFile({
       }
     }
   }
-
   throw lastError;
 }
 
-/**
- * 批量下载（带并发 & 总体进度）
- */
 async function downloadBatch({
-  tasks, // 任务列表
-  concurrency = 10, // 并发数
-  retries = 3, // 重试次数
-  delayMs = 2000, // 重试间隔
-  onProgress = () => {}, // 文件下载进度
-  onSuccess = () => {}, // 文件下载成功
-  onError = () => {}, // 文件下载失败
-  onEnd = () => {}, // 总体下载进度
+  tasks,
+  concurrency = 10,
+  retries = 3,
+  delayMs = 2000,
+  onProgress = () => {},
+  onSuccess = () => {},
+  onError = () => {},
+  onEnd = () => {},
 } = {}) {
   let completed = 0;
   const startTime = Date.now();
+
   async function runTask(task) {
     try {
       await downloadFile({
         url: task.url,
         dest: task.dest,
         retries,
-        completed,
         delayMs,
-        onProgress,
         onSuccess,
         onError,
       });
       completed++;
       onProgress({
         url: task.url,
-        progress: Number((completed / tasks.length).toFixed(2)), // 下载进度
-        percent: Number(((completed / tasks.length) * 100).toFixed(2)), // 下载进度百分比
-        completed, // 已下载数量
-        total: tasks.length, // 总下载数量
-        count: `${completed}/${tasks.length}`, // 已下载/总下载
+        progress: Number((completed / tasks.length).toFixed(2)),
+        percent: Number(((completed / tasks.length) * 100).toFixed(2)),
+        completed,
+        total: tasks.length,
+        count: `${completed}/${tasks.length}`,
       });
     } catch (error) {
       onError(error);
       completed--;
     }
   }
+
   const queue = [...tasks];
   const workers = new Array(concurrency).fill(null).map(async () => {
     while (queue.length > 0) {
@@ -146,48 +220,53 @@ async function downloadBatch({
     }
   });
   await Promise.all(workers);
+
   onEnd({
-    progress: Number((completed / tasks.length).toFixed(2)), // 下载进度
-    percent: Number(((completed / tasks.length) * 100).toFixed(2)), // 下载进度百分比
-    completed, // 已下载数量
-    total: tasks.length, // 总下载数量
-    count: `${completed}/${tasks.length}`, // 已下载/总下载
-    time: (Date.now() - startTime) / 1000, // 耗时,单位秒
-    isAllSuccess: completed === tasks.length, // 是否全部下载成功
+    progress: Number((completed / tasks.length).toFixed(2)),
+    percent: Number(((completed / tasks.length) * 100).toFixed(2)),
+    completed,
+    total: tasks.length,
+    count: `${completed}/${tasks.length}`,
+    time: (Date.now() - startTime) / 1000,
+    isAllSuccess: completed === tasks.length,
   });
 }
 
-/**
- * 开始下载
- * @param {Array} config 配置
- * @param {Object} options 选项
- * @param {string} options.baseDir 保存目录
- * @param {number} options.concurrency 并发数
- * @param {number} options.retries 重试次数
- * @param {number} options.delayMs 重试间隔
- * @param {Function} options.onProgress 文件下载进度
- * @param {Function} options.onSuccess 文件下载成功
- * @param {Function} options.onError 文件下载失败
- * @param {Function} options.onEnd 总体下载进度
- */
-async function startDownload(config, options) {
-  // 判断config是不是字符串
-  if (typeof config === "string") {
-    config = await fetch(config, {
-      headers: {
-        "Content-Type": "application/json",
-      },
-    });
-    config = await config.json();
+async function download(
+  config,
+  options = {
+    baseDir: "./download",
+    concurrency: 10,
+    retries: 3,
+    delayMs: 1000,
+    onStart: () => {},
+    onProgress: () => {},
+    onSuccess: () => {},
+    onError: () => {},
+    onEnd: () => {},
   }
+) {
+  if (typeof config === "string") {
+    options.onStart({ msg: "正在加载配置文件..." });
+    let res = await nodeFetch(config, {
+      headers: { "Content-Type": "application/json" },
+    });
+    config = await res.json();
+  }
+
   const tasks = extractTasks(config, options.baseDir);
-  console.log(`共提取到 ${tasks.length} 个文件任务`);
-  await downloadBatch({
-    tasks,
-    ...options,
+  options.onStart({
+    msg: `配置文件加载完成，共提取到 ${tasks.length} 个文件任务`,
   });
+
+  await downloadBatch({ tasks, ...options });
+}
+
+function isNeedDownload(baseDir) {
+  return !fs.existsSync(baseDir);
 }
 
 module.exports = {
-  startDownload,
+  download,
+  isNeedDownload,
 };

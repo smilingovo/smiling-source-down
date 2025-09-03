@@ -1,6 +1,6 @@
 {
   "name": "smiling-source-down",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "description": "A powerful source download library with resume capability and batch processing",
   "main": "dist/index.js",
   "type": "commonjs",
